@@ -1,14 +1,15 @@
 (defmodule dired/versioned
-  "Which of a Dired listing's entries are under version control, and under which: a column of
-notes past the names — `git` or `mur` on what the checkout keeps, `untracked` or `ignored` on what
-it does not, `git checkout` on a folder that is a checkout of its own — and on the header line the
-checkout the directory is in, or that it is in none.
+  "Which of a Dired listing's entries are under version control: an icon before each name — `·`
+kept by the checkout, `?` untracked, `–` ignored, none for an empty folder, `•` a folder that is a
+checkout of its own — and on the header line the checkout the directory is in, or that it is in
+none, with the counts that are the icons' legend.
 
-The answer is std's `vcs` (so a VCS a package registers is named like the others). It costs the
-loop nothing: the listing shows at once, the idle beat asks in a task, and the task makes the
-notes themselves, so a frame only looks them up for the rows it shows. They are a line-note source
-(`model/register-line-note-source`), never text in the listing, so the columns, the names and
-wdired's edits are as they were. Read again when the listing is (`g`)."
+The answer is std's `vcs` (so a VCS a package registers is read like git). It costs the
+loop little: the listing shows at once, the idle beat asks in a task, and the icons are laid out
+once when the answer lands. They are virtual text (`inlinetext`), never text in the listing, so
+the columns, the names and wdired's edits are as they were. Read again when the listing is (`g`)."
+  (:use editor/buffer :only [buffer-rope]) ; the listing's text, for the column its names start at
+  (:use theme) ; defchrome and the palette — the icons' faces
   (:use model)) ; ed-current-buf / ed-set-buf / ed-update-named / register-idle-job / register-task-reply
 
 ;; ---- what each entry is ------------------------------------------------------------------
@@ -63,6 +64,14 @@ keep), else `:ignored`.
         listed
         (if (= dir root) "" (str (string/substring dir (inc (count root)) (count dir)) "/"))])))
 
+(defn- answered? (kind dir kept listed)
+  ;; whether the VCS answered at all. An empty list IS nil, so "no files" reads as "no answer": any
+  ;; file listed is an answer (nothing tracked yet, in a new checkout or folder), and where git
+  ;; lists none at all (a folder of ignored files) that it can name the commit is one
+  (or (not (empty? kept))
+    (not (empty? listed))
+    (and (= kind :git) (not (nil? (vcs/git-id dir))))))
+
 (defn read-versions (dir names)
   "What version control says of the directory `dir` listing `names`: `{:kind :root :top?
 :states :checkouts}` — the checkout it is in (nil for none) and whether `dir` is its top, each entry's state ([[entry-states]], nil
@@ -88,18 +97,16 @@ own. Runs the VCS, so call it off the loop."
             empty-folders (into #{}
                             (seq/filter folders
                               (fn (name) (empty? (or (file/ls (path/join dir name)) '())))))
-            markers (into #{} (map backends (fn (backend) (:marker (second backend))))))
-        (if (or (nil? kept) (nil? listed))
-          found
-          (assoc found
-            :states
-              (entry-states (seq/reject entries (fn (name) (contains? markers name)))
-                kept listed prefix empty-folders)))))))
+            markers (into #{} (map backends (fn (backend) (:marker (second backend)))))
+            stated (seq/reject entries (fn (name) (contains? markers name))))
+        (if (or (empty? stated) (answered? (:kind where) dir kept listed))
+          (assoc found :states (entry-states stated kept listed prefix empty-folders))
+          found)))))
 
 ;; ---- read on the idle beat, off the loop ---------------------------------------------------
 ;; The listing's buffer carries what was read (`:dired-versions`) and whether it has been asked
 ;; for since it was listed (`:dired-versions-asked`, which a fresh listing clears). The old
-;; answer stays up until the new one lands, so `g` does not blink the notes.
+;; answer stays up until the new one lands, so `g` does not blink the icons.
 
 (def *read-timeout-ms* 30000)
 ;; How long a read may take before its task is stopped: a VCS stuck on a network filesystem.
@@ -115,18 +122,17 @@ read since it was listed, with no read in flight — what arms the idle beat for
 
 (defn launch-versions (m)
   "Read the selected listing's version control ([[read-versions]]) off the loop, when it is due
-([[versions-stale?]]), and make its notes there ([[listing-notes]]), as the reader's trust in the project allows. A headless model reads it
+([[versions-stale?]]), and make its icons there ([[listing-icons]]), as the reader's trust in the project allows. A headless model reads it
 inline."
   (if (not (versions-stale? m))
     m
     (let (buffer (ed-current-buf m)
           dir (:dired-dir buffer)
           names (:dired-names buffer)
-          links (:dired-links buffer)
           untrusted? (not (trust/allowed? m dir))
           produce (fn ()
                     (binding (vcs/*untrusted* untrusted?)
-                      {:dir dir :versions (listing-notes (read-versions dir names) names links)}))
+                      {:dir dir :versions (listing-icons (read-versions dir names) names)}))
           asked (ed-set-buf m (assoc buffer :dired-versions-asked true)))
       (if (ed-headless?)
         (apply-versions asked (produce))
@@ -141,92 +147,117 @@ directory, found by name: the reader may have moved on."
       (ed-update-named freed
         (:dir answer)
         (fn (buffer)
-          (if (nil? (:dired-dir buffer)) buffer (assoc buffer :dired-versions (:versions answer))))))))
+          (if (nil? (:dired-dir buffer))
+            buffer
+            (lay-icons (assoc buffer :dired-versions (:versions answer)))))))))
 
 (register-idle-job :dired-versions
   {:rank 105 :run 'dired/versioned/launch-versions :stale? 'dired/versioned/versions-stale?})
 
 (register-task-reply :dired-versions-proc 'dired/versioned/apply-versions nil nil)
 
-;; ---- the notes -------------------------------------------------------------------------------
-;; Colour is for what stands out: a file the VCS keeps is the usual case and says so quietly, an
-;; untracked one is amber, an ignored one recedes, and a checkout's top is green.
+;; ---- the icons -------------------------------------------------------------------------------
+;; One icon a row, in a column of its own just before the names, so it lines up whatever the names
+;; are. Plain geometric characters: an icon font's would be boxes for a reader without the font.
+;; Colour is for what stands out: what the VCS keeps is the usual case and says so quietly, an
+;; untracked entry is amber, what is left out recedes, and a checkout's top is green. The header
+;; line's notes are the legend.
 
-(def *column-max* 32)
-;; The notes line up past the longest name, but no further right than this: one long name must not
-;; push every note off the pane. A longer name has its note right after it.
+(defchrome face-kept {:fg *overlay2*}) ; under version control
+(defchrome face-untracked {:fg *yellow* :bold true}) ; a file the VCS does not keep yet
+(defchrome face-left-out {:fg *overlay0*}) ; ignored
+(defchrome face-checkout {:fg *green*}) ; a folder that is a checkout of its own
 
-(defn- header-note (versions)
-  ;; the header line's note: the checkout the directory is in, and where its top is when not
-  ;; here. The marker alone says that, so it stands when the VCS is not installed or fails: the
-  ;; rows then have no note, and nothing is raised or warned about.
-  (let (kind (->string (or (:kind versions) "")))
+(def- checkout-icon "•")
+
+(def- state-icons
+  {:versioned {:icon "·" :face 'dired/versioned/face-kept}
+   :untracked {:icon "?" :face 'dired/versioned/face-untracked}
+   :ignored {:icon "–" :face 'dired/versioned/face-left-out}})
+
+(defn entry-icon (versions name)
+  "`{:icon :face}` for the entry `name` from what [[read-versions]] answered — `:face` the name of
+a chrome face — or nil for one there is nothing to say of: `.`, `..`, the VCS's own folder, an empty
+folder, and in a directory that is in no checkout every entry but the folders that are one.
+
+    (:icon (dired/versioned/entry-icon {:kind :git :states {\"a\" :untracked}} \"a\"))   ;=> \"?\"
+    (:icon (dired/versioned/entry-icon {:checkouts {\"a\" :mur}} \"a\"))   ;=> \"•\""
+  (if (contains? (or (:checkouts versions) {}) name)
+    {:icon checkout-icon :face 'dired/versioned/face-checkout}
+    (get state-icons (get (:states versions) name))))
+
+(defn header-notes (versions)
+  "The header line's notes: that the directory is in a checkout, and where its top is when not here,
+then how many entries stand out, each count behind its icon — the legend of the rows'."
+  (let (states (:states versions)
+        checkouts (or (:checkouts versions) {})
+        ;; as the rows show them: a folder that is a checkout says that, whatever its state
+        tally (seq/frequencies (seq/keep (or states {})
+                                 (fn ([name state]) (when (not (contains? checkouts name)) state))))
+        counted (fn (state note-kind)
+                  (let (number (get tally state 0))
+                    (when (> number 0)
+                      {:kind note-kind
+                       :text (str (:icon (get state-icons state)) " " number " " (->string state))}))))
     (cond
-      (nil? (:kind versions)) {:kind :hint :text "not under version control"}
-      (:top? versions) {:kind :pass :text (str kind " checkout")}
+      (nil? (:kind versions)) [{:kind :hint :text "not under version control"}]
+      (nil? states) [{:kind :warn :text "version control did not answer"}]
       else
-        {:kind :pass
-         :text (str "in the " kind " checkout " (path/abbreviate (or (:root versions) "")))})))
+        (into [{:kind :pass
+                :text (str checkout-icon
+                        " checkout"
+                        (if (:top? versions)
+                          ""
+                          (str " " (path/abbreviate (or (:root versions) "")))))}]
+          (seq/reject [(counted :untracked :warn) (counted :ignored :hint)]
+            nil?)))))
 
-(defn entry-note (versions name)
-  "The note on the row of the entry `name` from what [[read-versions]] answered, or nil for one
-there is nothing to say of: `.`, `..`, the VCS's own folder, and in a directory that is in no
-checkout every entry but the folders that are one.
+(defn listing-icons (versions names)
+  "What a listing of `names` shows of `versions`, ready to paint: `{:header notes :rows {name
+{:icon :face}}}`. Made once per read, off the loop."
+  {:header (header-notes versions)
+   :rows (into {}
+           (seq/keep names
+             (fn (name) (let (icon (entry-icon versions name)) (when icon [name icon])))))})
 
-    (dired/versioned/entry-note {:kind :git :states {\"a\" :untracked}} \"a\")
-    ;=> {:kind :warn :text \"untracked\"}"
-  (let (own (get (:checkouts versions) name)
-        state (get (:states versions) name))
-    (cond
-      own {:kind :pass :text (str (->string own) " checkout")}
-      (= state :versioned) {:kind :info :text (->string (:kind versions))}
-      (= state :untracked) {:kind :warn :text "untracked"}
-      (= state :ignored) {:kind :hint :text "ignored"}
-      (= state :empty) {:kind :hint :text "empty"}
-      else nil)))
+(def- *column-width* 2) ; the icon's cell, and the gap before the name
 
-(defn listing-notes (versions names links)
-  "The notes a listing of `names` shows, ready to paint: `{:header note :rows {name note}}`, the
-rows' padded into one column past the names (`links`, a symlink's name -> target, counted as its
-row shows it), no further than [[*column-max*]]. Made once per read, off the loop."
-  (let (noted (seq/keep names
-                (fn (name)
-                  (let (note (entry-note versions name)
-                        target (get links name))
-                    (when note
-                      [name
-                        note
-                        (string/display-width (if target (str name " -> " target) name))]))))
-        column (math/min *column-max*
-                 (fold noted 0 (fn (widest [_name _note width]) (math/max widest width)))))
-    {:header (header-note versions)
-     :rows (into {}
-             (map noted
-               (fn ([name note width])
-                 [name
-                   (assoc note
-                     :text (str (string/repeat " " (math/max 0 (- column width))) (:text note)))])))}))
+(defn lay-icons (buffer)
+  "The listing `buffer` with its icon column laid out before the names, from the answer it holds
+(`:dired-versions`) — blank until there is one, so the names do not move when it lands. Any other
+buffer, and another machine's listing (never read), as it was."
+  (let (dir (:dired-dir buffer))
+    (if (or (not (string? dir)) (not (nil? (ed-path-handler dir))))
+      buffer
+      (let (versions (:dired-versions buffer)
+            rows (or (:rows versions) {})
+            column (names-column buffer))
+        (inlinetext/set-line-annotations buffer
+          :dired-versions (into {}
+            (map (seq/enumerate (:dired-names buffer))
+              (fn ([index name])
+                (let (icon (get rows name))
+                  [(inc index)
+                    [[column
+                       *column-width*
+                       (string/pad-right (or (:icon icon) "") *column-width*)
+                       (:face icon)]]])))))))))
+
+(defn- names-column (buffer)
+  ;; the column every name starts at: the fields before it are padded to one width, and the first
+  ;; row's name is `.`, so it is the last character of that row
+  (let (rope (buffer-rope buffer))
+    (math/max 0 (- (textpos/ed-line-end rope 1) (text/line->char rope 1) 1))))
 
 (defn version-notes (_m _pane buffer geometry)
-  "The line-note source's run: the notes of the rows `geometry` shows, `{line [note]}` — `{}` for
-any buffer but a listing whose version control has been read. Only looked up: the task made them
-([[listing-notes]])."
-  (let (versions (:dired-versions buffer))
-    (if (or (nil? versions) (nil? (:dired-dir buffer)))
-      {}
-      (let (names (:dired-names buffer)
-            rows (:rows versions)
-            top (:top geometry)
-            end (math/min (+ top (:render-height geometry)) (inc (count names))))
-        (into {}
-          (seq/keep (range top end)
-            (fn (line)
-              (let (note (if (= line 0) (:header versions) (get rows (nth names (dec line)))))
-                (when note [line [note]])))))))))
+  "The line-note source's run: the header line's notes ([[header-notes]]) when `geometry` shows
+it, `{}` for any buffer but a listing whose version control has been read."
+  (let (header (:header (:dired-versions buffer)))
+    (if (and header (:dired-dir buffer) (= (:top geometry) 0)) {0 header} {})))
 
 (defn version-notes-deps (_m _pane buffer)
   "What the notes read besides the listing's text."
-  (:dired-versions buffer))
+  (:header (:dired-versions buffer)))
 
 (register-line-note-source :dired-versions
   {:rank 40 :run 'dired/versioned/version-notes :deps 'dired/versioned/version-notes-deps})
