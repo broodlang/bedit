@@ -1722,6 +1722,16 @@ src/dired/writable.blsp
     back; C-x C-q leaves, asking when changed (`editspans/leave`,
     dired's `:writable {:enter …}` entering it — dired binds no C-x C-q); C-n / C-p
     / C-a keep to the name column, RET refused
+src/dired/versioned.blsp
+    which entries are under version control and under which: a line-note
+    source (`register-line-note-source`, never text in the listing) saying
+    `git` / `mur`, `untracked` / `ignored` / `empty`, `git checkout` for a
+    folder that is one, and on the header line the directory's own checkout,
+    in a column past the names. The task makes the notes (`listing-notes`), so
+    a frame only looks up the rows it shows; git is asked in the listed folder.
+    Read through std's `vcs` by an idle job, off the loop (`read-versions`),
+    once per listing (`:dired-versions-asked`, cleared by `ed-dired-render`);
+    not for another machine's directory
 src/dired/fileops.blsp
     what dired's deletes need past brood's `file/`: a path removed for good and
     what that takes counted. Copy, move and the TRASH are brood's

@@ -1,0 +1,114 @@
+;; Dired's version control notes: which entries are kept, by which VCS, and which are not.
+(defmodule dired-versioned-test
+  (:use testkit :only [press m-of cur]) ; the shared test helpers (tests/support)
+  (:use dired :only [ed-show-dired])
+  (:use dired/versioned)
+  (:use test))
+
+(purge-stale-temp "bedit-dired-versioned-")
+
+(defn- git! (dir args)
+  (let (result (os/cmd "git"
+                 (append ["-c" "user.name=t" "-c" "user.email=t@example.com"] args)
+                 {:cwd dir}))
+    (when (not (= (:exit result) 0)) (error (str "git " args ": " (:stderr result))))))
+
+(defn- write! (dir name) (file/spit (path/join dir name) "x\n"))
+
+(defn- repository ()
+  "A git checkout with a tracked, an untracked and an ignored file, a folder of each sort, an
+empty one, and a checkout nested in it."
+  (let (dir (temp-dir "bedit-dired-versioned-"))
+    (do
+      (doseq (folder ["src" "new" "build" "empty" "nested"]) (file/mkdir (path/join dir folder)))
+      (git! dir ["init" "-q"])
+      (git! (path/join dir "nested") ["init" "-q"])
+      (file/spit (path/join dir ".gitignore") "build/\n*.log\n")
+      (doseq (name ["kept.txt" "src/kept.txt" "src/new.txt" "new/a" "build/out" "a.log" "new.txt"])
+        (write! dir name))
+      (git! dir ["add" ".gitignore" "kept.txt" "src/kept.txt"])
+      dir)))
+
+(defn- listed (dir) (launch-versions (ed-show-dired (m-of "") dir)))
+
+(defn- notes (m)
+  "`{name text}` of the notes on the listing's rows, the header line's under `:header`."
+  (let (buffer (cur m)
+        names (:dired-names buffer)
+        by-line (version-notes m nil buffer {:top 0 :render-height 100}))
+    (into {}
+      (map by-line
+        (fn ([line [note]])
+          [(if (= line 0) :header (nth names (dec line))) (string/trim (:text note))])))))
+
+(describe "dired: what is under version control, and under which"
+  (test "each row of a git checkout says whether git keeps it"
+    (let (dir (repository) shown (notes (listed dir)))
+      (assert= "git checkout" (:header shown))
+      (assert= "git" (get shown "kept.txt"))
+      (assert= "git" (get shown "src"))
+      (assert= "untracked" (get shown "new.txt"))
+      (assert= "untracked" (get shown "new"))
+      (assert= "ignored" (get shown "a.log"))
+      (assert= "git checkout" (get shown "nested"))
+      (assert= "empty" (get shown "empty"))
+      ;; nothing to say of the VCS's own folder or the dots
+      (is (nil? (get shown ".git")))
+      (is (nil? (get shown "..")))))
+  (test "a folder inside the checkout is read from the checkout's top"
+    (let (dir (repository) shown (notes (listed (path/join dir "src"))))
+      (assert= (str "in the git checkout " (path/abbreviate dir)) (:header shown))
+      (assert= "git" (get shown "kept.txt"))
+      (assert= "untracked" (get shown "new.txt"))))
+  (test "a directory in no checkout says so, and names the folders that are one"
+    (let (dir (temp-dir "bedit-dired-versioned-"))
+      (do
+        (file/mkdir (path/join dir "project"))
+        (file/mkdir (path/join dir "plain"))
+        (git! (path/join dir "project") ["init" "-q"])
+        (let (shown (notes (listed dir)))
+          (assert= "not under version control" (:header shown))
+          (assert= "git checkout" (get shown "project"))
+          (is (nil? (get shown "plain")))))))
+  (test "another VCS is named by its own kind"
+    (assert= "mur" (:text (entry-note {:kind :mur :states {"a" :versioned}} "a")))
+    (assert= "mur checkout" (:text (entry-note {:checkouts {"a" :mur}} "a"))))
+  (test "a VCS that could not answer is said, and no row claims anything"
+    (let (dir (repository)
+          silent (apply-versions (listed dir)
+                   {:dir dir
+                    :versions (listing-notes {:kind :git :root dir :checkouts {} :states nil}
+                                ["." ".." "kept.txt"]
+                                {})}))
+      (assert= {:header "git checkout, but git did not answer"} (notes silent)))))
+
+(describe "dired: when version control is read"
+  (test "once per listing: g reads it again, the old notes standing until then"
+    (let (dir (repository) m (listed dir))
+      (is (not (versions-stale? m)))
+      (git! dir ["add" "new.txt"])
+      (let (again (press m ["g"]))
+        (is (versions-stale? again))
+        (assert= "untracked" (get (notes again) "new.txt"))
+        (assert= "git" (get (notes (launch-versions again)) "new.txt")))))
+  (test "an answer for a listing since closed, or a read that failed, changes nothing"
+    (let (m (assoc (m-of "") :dired-versions-proc :job-1))
+      (is (nil? (:dired-versions-proc (apply-versions m nil))))
+      (assert= (:buffers m) (:buffers (apply-versions m {:dir "/gone" :versions {}})))))
+  (test "a buffer that is no listing is never read"
+    (is (not (versions-stale? (m-of "text"))))))
+
+(describe "dired: the notes line up past the names"
+  (test "in one column, a symlink's target counted, a very long name past it"
+    (let (long-name (string/repeat "n" 50)
+          rows (:rows (listing-notes {:kind :git
+                                      :states {"a" :versioned "link" :versioned long-name :ignored}}
+                        ["a" "link" long-name]
+                        {"link" "target"})))
+      (assert= (str (string/repeat " " 31) "git") (:text (get rows "a")))
+      (assert= (str (string/repeat " " 18) "git") (:text (get rows "link"))) ; link -> target is 14
+      (assert= "ignored" (:text (get rows long-name)))))
+  (test "only the rows on screen are looked up"
+    (let (buffer (cur (listed (repository))))
+      (is (every? (keys (version-notes nil nil buffer {:top 4 :render-height 2}))
+            (fn (line) (contains? #{4 5} line)))))))
