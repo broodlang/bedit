@@ -879,7 +879,8 @@ src/wrap.blsp              where a line falls on screen rows: the pure break rul
 src/inlinetext.blsp         INLINE ANNOTATIONS (Emacs's `before-string` overlay, what an LSP
                             inlay hint is): `{:at :text :face}` virtual text shown AT a position
                             inside a line, owner-keyed (`set-annotations buf owner [...]`,
-                            `clear`), each anchor a buffer MARKER so edits carry it (left gravity:
+                            `clear`; `set-line-annotations` for a listing written whole, by line
+                            and unmarked), each anchor a buffer MARKER so edits carry it (left gravity:
                             text typed at it lands after it, where the caret is painted). Never
                             buffer text: it takes cells in the row table (`scroll/ed-row-extras`
                             `:inline`, so the buffer lays out row-wise), point cannot be inside
@@ -1722,6 +1723,17 @@ src/dired/writable.blsp
     back; C-x C-q leaves, asking when changed (`editspans/leave`,
     dired's `:writable {:enter …}` entering it — dired binds no C-x C-q); C-n / C-p
     / C-a keep to the name column, RET refused
+src/dired/versioned.blsp
+    which entries are under version control: an icon column just
+    before the names (`·` kept, `?` untracked, `–` ignored, none for an empty folder, `•` a
+    folder that is a checkout), virtual text (`inlinetext/set-line-annotations`,
+    never text in the listing), blank until the answer lands so the names do not
+    move; and on the header line (a line-note source) the checkout it is in
+    and the counts, the icons' legend. The task makes the icons (`listing-icons`),
+    `lay-icons` lays them out when the answer lands and when the listing is written;
+    git is asked in the listed folder. Read through std's `vcs` by an idle job, off
+    the loop (`read-versions`), once per listing (`:dired-versions-asked`, cleared
+    by `ed-dired-render`); not for another machine's directory
 src/dired/fileops.blsp
     what dired's deletes need past brood's `file/`: a path removed for good and
     what that takes counted. Copy, move and the TRASH are brood's

@@ -1,0 +1,139 @@
+;; Dired's version control notes: which entries are kept, by which VCS, and which are not.
+(defmodule dired-versioned-test
+  (:use testkit :only [press m-of cur]) ; the shared test helpers (tests/support)
+  (:use dired :only [ed-show-dired])
+  (:use dired/versioned)
+  (:use editor/buffer :only [buffer-text])
+  (:use test))
+
+(purge-stale-temp "bedit-dired-versioned-")
+
+(defn- git! (dir args)
+  (let (result (os/cmd "git"
+                 (append ["-c" "user.name=t" "-c" "user.email=t@example.com"] args)
+                 {:cwd dir}))
+    (when (not (= (:exit result) 0)) (error (str "git " args ": " (:stderr result))))))
+
+(defn- write! (dir name) (file/spit (path/join dir name) "x\n"))
+
+(defn- repository ()
+  "A git checkout with a tracked, an untracked and an ignored file, a folder of each sort, an
+empty one, and a checkout nested in it."
+  (let (dir (temp-dir "bedit-dired-versioned-"))
+    (do
+      (doseq (folder ["src" "new" "build" "empty" "nested"]) (file/mkdir (path/join dir folder)))
+      (git! dir ["init" "-q"])
+      (git! (path/join dir "nested") ["init" "-q"])
+      (file/spit (path/join dir ".gitignore") "build/\n*.log\n")
+      (doseq (name ["kept.txt" "src/kept.txt" "src/new.txt" "new/a" "build/out" "a.log" "new.txt"])
+        (write! dir name))
+      (git! dir ["add" ".gitignore" "kept.txt" "src/kept.txt"])
+      dir)))
+
+(defn- listed (dir) (launch-versions (ed-show-dired (m-of "") dir)))
+
+(defn- icons (m)
+  "`{name icon}` of the icon column the listing shows, a blank one left out, the header line's
+notes under `:header`."
+  (let (buffer (cur m)
+        by-line (inlinetext/line-annotations buffer)
+        header (get (version-notes m nil buffer {:top 0 :render-height 100}) 0))
+    (into (if header {:header (map header :text)} {})
+      (seq/keep (seq/enumerate (:dired-names buffer))
+        (fn ([index name])
+          (let (icon (string/trim (nth (first (get by-line (inc index))) 2)))
+            (when (not (= icon "")) [name icon])))))))
+
+(describe "dired: what is under version control"
+  (test "each row of a git checkout says whether git keeps it"
+    (let (dir (repository) shown (icons (listed dir)))
+      (assert= ["• checkout" "? 2 untracked" "– 2 ignored"] (vec (:header shown)))
+      (assert= "·" (get shown "kept.txt"))
+      (assert= "·" (get shown "src"))
+      (assert= "?" (get shown "new.txt"))
+      (assert= "?" (get shown "new"))
+      (assert= "–" (get shown "a.log"))
+      (assert= "•" (get shown "nested"))
+      (is (nil? (get shown "empty")))
+      ;; nothing to say of the VCS's own folder or the dots
+      (is (nil? (get shown ".git")))
+      (is (nil? (get shown "..")))))
+  (test "a folder inside the checkout is read from the checkout's top"
+    (let (dir (repository) shown (icons (listed (path/join dir "src"))))
+      (assert= (str "• checkout " (path/abbreviate dir)) (first (:header shown)))
+      (assert= "·" (get shown "kept.txt"))
+      (assert= "?" (get shown "new.txt"))))
+  (test "a folder git tracks nothing in is still answered for: new files, ignored ones, none"
+    (let (dir (repository))
+      (do
+        (git! dir ["commit" "-q" "-m" "first"])
+        (assert= "?" (get (icons (listed (path/join dir "new"))) "a"))
+        (assert= "–" (get (icons (listed (path/join dir "build"))) "out"))
+        (assert= [(str "• checkout " (path/abbreviate dir))]
+          (vec (:header (icons (listed (path/join dir "empty")))))))))
+  (test "a directory in no checkout says so, and names the folders that are one"
+    (let (dir (temp-dir "bedit-dired-versioned-"))
+      (do
+        (file/mkdir (path/join dir "project"))
+        (file/mkdir (path/join dir "plain"))
+        (git! (path/join dir "project") ["init" "-q"])
+        (let (shown (icons (listed dir)))
+          (assert= ["not under version control"] (vec (:header shown)))
+          (assert= "•" (get shown "project"))
+          (is (nil? (get shown "plain")))))))
+  (test "another VCS reads as git does"
+    (assert= "• checkout" (:text (first (header-notes {:kind :mur :top? true :states {}}))))
+    (assert= "•" (:icon (entry-icon {:checkouts {"a" :mur}} "a"))))
+  (test "a VCS that is not installed leaves the rows bare, and raises nothing"
+    (let (dir (temp-dir "bedit-dired-versioned-"))
+      (do
+        (file/mkdir (path/join dir ".mur"))
+        (write! dir "a.txt")
+        (binding (vc/murcore/*mur-program* "/no/such/mur")
+          (assert= {:header (list "version control did not answer")} (icons (listed dir))))))))
+
+(describe "dired: when version control is read"
+  (test "once per listing: g reads it again, the old notes standing until then"
+    (let (dir (repository) m (listed dir))
+      (is (not (versions-stale? m)))
+      (git! dir ["add" "new.txt"])
+      (let (again (press m ["g"]))
+        (is (versions-stale? again))
+        (assert= "?" (get (icons again) "new.txt"))
+        (assert= "·" (get (icons (launch-versions again)) "new.txt")))))
+  (test "an answer for a listing since closed, or a read that failed, changes nothing"
+    (let (m (assoc (m-of "") :dired-versions-proc :job-1))
+      (is (nil? (:dired-versions-proc (apply-versions m nil))))
+      (assert= (:buffers m) (:buffers (apply-versions m {:dir "/gone" :versions {}})))))
+  (test "a buffer that is no listing is never read"
+    (is (not (versions-stale? (m-of "text"))))))
+
+(defn- icon-columns (m)
+  ;; the distinct `[column width]` the rows' icons are laid at
+  (seq/distinct (map (vals (inlinetext/line-annotations (cur m)))
+                  (fn ([[column width _text _face]]) [column width]))))
+
+(describe "dired: the icons are one column, just before the names"
+  (test "whatever the names are, every row has it, and the text holds none of it"
+    (let (dir (repository) long-name (string/repeat "n" 60))
+      (do
+        (write! dir long-name)
+        (let (m (listed dir)
+              text (buffer-text (cur m))
+              row (second (string/split text "\n")))
+          (assert= [[(dec (count row)) 2]] (vec (icon-columns m)))
+          (assert= (count (:dired-names (cur m))) (count (inlinetext/line-annotations (cur m))))
+          (is (not (includes? text "·")))))))
+  (test "the column is there, blank, before the answer lands: the names do not move"
+    (let (dir (temp-dir "bedit-dired-versioned-"))
+      (do
+        (file/mkdir dir)
+        (write! dir "a.txt")
+        (git! dir ["init" "-q"])
+        (let (before (ed-show-dired (m-of "") dir) after (launch-versions before))
+          (assert= {} (icons before))
+          (assert= "?" (get (icons after) "a.txt"))
+          (assert= (vec (icon-columns before)) (vec (icon-columns after)))))))
+  (test "a mark on the row leaves its icon"
+    (let (m (press (listed (repository)) ["n" "n" "m"]))
+      (assert= "·" (get (icons m) "kept.txt")))))
