@@ -155,25 +155,61 @@ ADR-596) — a timer or a worker it spawned — else nil (a registration at run 
 file owns)."
   (or (reflect/current-file) *claimant* (acting-claimant)))
 
-(defn- push-claim (kind key file shadowed)
-  "Record that `file` claims `[kind key]` — on top of what was there, replacing its own
-earlier claim — without writing the registry. `shadowed` is what the registry held before
-this claim: the entry of the claim it now covers, which that claim keeps from here on."
+;; brood's `registry/previous`, resolved once: nil on a brood without it (0.60 and before).
+(def- *registry-previous*
+  (when (bound? 'registry/previous) (reflect/bound-value 'registry/previous)))
+
+(defn previous (kind key)
+  "The entry a reload took out from under `key` in the `std/registry` id `kind`, while the
+module that wrote it loads again, else nil — brood's `registry/previous` (after 0.60; nil on a
+brood without it). A load that decides by what is registered already reads it to decide as its
+first load did, before what came after it was there.
+
+    (ownership/previous :doc/none :k)   ;=> nil"
+  (when *registry-previous* (*registry-previous* kind key)))
+
+(defn- previous-claim-record (claim-key)
+  ;; the claim record a reload took out with the module that wrote it last, while that module
+  ;; loads again: so the claims under it come back
+  (let (stored (previous :ownership/claims claim-key))
+    (cond
+      (string? stored) {:stack [{:file stored}] :base-present? false :base nil}
+      (map? stored) stored
+      else nil)))
+
+(defn- push-claim (kind key file shadowed entry)
+  "Record that `file` claims `[kind key]` with `entry`, without writing the registry, and answer
+whether its claim is the top one, whose entry the registry is to hold. A file new to the key
+goes on top of what was there; `shadowed` is what the registry held before, the entry of the
+claim it now covers, which that claim keeps from here on. A file that already claims the key
+keeps its place: that is its module loading again (a partial rebuild, a package reloaded), and a
+load from scratch would have put it where it was, so a reload of the claim another covered
+does not make it the live one. Under the top, its layer keeps `entry` for when the ones above go."
   (let (claim-key [kind key]
         record (or (claim-record claim-key)
+                 (previous-claim-record claim-key)
                  (let ([present? value] (kind-lookup kind key))
                    {:stack [] :base-present? present? :base value}))
-        others (into [] (seq/reject (:stack record) (fn (layer) (= (:file layer) file))))
-        covered (if (or (empty? others) (contains? (last others) :entry))
-                  others
-                  (conj (into [] (take others (- (count others) 1)))
-                    (assoc (last others) :entry shadowed))))
-    (put-claim-record! claim-key (assoc record :stack (conj covered {:file file})))
+        stack (into [] (:stack record))
+        found (seq/index-where stack (fn (layer) (= (:file layer) file)))
+        at (when (>= found 0) found)
+        top? (or (nil? at) (= at (- (count stack) 1)))
+        placed (cond
+                 (nil? at)
+                   (let (covered (if (or (empty? stack) (contains? (last stack) :entry))
+                                   stack
+                                   (conj (into [] (take stack (- (count stack) 1)))
+                                     (assoc (last stack) :entry shadowed))))
+                     (conj covered {:file file}))
+                 top? stack
+                 else (assoc stack at {:file file :entry entry})))
+    (put-claim-record! claim-key (assoc record :stack placed))
     ;; indexed by file, so taking a package's claims back reads its own, not every claim
     ;; (a key a claim no longer holds is checked against the record when it is read)
     (registry/put :ownership/by-file
       file
-      (conj (registry/lookup :ownership/by-file file #{}) claim-key))))
+      (conj (registry/lookup :ownership/by-file file #{}) claim-key))
+    top?))
 
 (defn- claim-keys-under (prefix)
   ;; every claim key a file under `prefix` claimed at some point — a superset, from the index
@@ -188,13 +224,14 @@ this claim: the entry of the claim it now covers, which that claim keeps from he
 
 (defn claim! (kind key entry)
   "Register `entry` under `key` in the registry `kind` — replacing what is there — and record
-who did ([[current-claimant]]). A registration no file owns clears the record: the entry is
-nobody's to take back. Returns `entry`."
+who did ([[current-claimant]]). A file that already claims the key keeps its place among the
+claims on it (a reload of its module): under another, its entry waits for that claim to go. A
+registration no file owns clears the record: the entry is nobody's to take back. Returns `entry`."
   (let (file (current-claimant))
     (if (nil? file)
-      (registry/remove :ownership/claims [kind key])
-      (push-claim kind key file (second (kind-lookup kind key))))
-    (kind-write kind key entry)
+      (do (registry/remove :ownership/claims [kind key]) (kind-write kind key entry))
+      (when (push-claim kind key file (second (kind-lookup kind key)) entry)
+        (kind-write kind key entry)))
     entry))
 
 (defn adopt! (kind key file base-present? base)
@@ -205,8 +242,11 @@ through [[claim!]] (std's `settings/define`) — over `base`, what it held befor
     (when present?
       (when (nil? (registry/lookup :ownership/claims [kind key]))
         (put-claim-record! [kind key] {:stack [] :base-present? base-present? :base base}))
-      ;; the registry already holds the new row, so what the covered claim gives back is `base`
-      (push-claim kind key file base))))
+      ;; the registry already holds the new row, so what the covered claim gives back is `base`;
+      ;; a file that keeps its place under another claim gives the row back to that claim's entry
+      (let ([_ row] (kind-lookup kind key))
+        (when (not (push-claim kind key file base row))
+          (kind-write kind key base))))))
 
 (defn unclaim! (kind key)
   "Remove `key` from the registry `kind` outright, with every claim on it — an explicit
