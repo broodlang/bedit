@@ -29,6 +29,23 @@ case "$os/$arch" in
   *) die "there is no bedit build for $os on $arch; build from source (see the README)" ;;
 esac
 
+# The Linux build starts on the glibc it was built on and newer ones: glibc_floor is the
+# release runner's (.github/workflows/release.yml, ubuntu-24.04). Said here, before a
+# download that could only end in a loader error.
+if [ "$os" = Linux ]; then
+  glibc_floor="2.39"
+  glibc="$(getconf GNU_LIBC_VERSION 2>/dev/null | cut -d' ' -f2)"
+  case "$glibc" in
+    [0-9]*.[0-9]*)
+      if [ "${glibc%%.*}" -lt "${glibc_floor%%.*}" ] || {
+           [ "${glibc%%.*}" -eq "${glibc_floor%%.*}" ] && [ "${glibc#*.}" -lt "${glibc_floor#*.}" ]; }; then
+        die "this system's glibc is $glibc and bedit's build needs $glibc_floor or newer (Ubuntu 24.04, Debian 13); build from source (see the README)"
+      fi ;;
+    "") { ldd --version 2>&1 || true; } | grep -qi musl \
+          && die "there is no bedit build for a musl Linux (Alpine); build from source (see the README)" ;;
+  esac
+fi
+
 # --- download helpers --------------------------------------------------------
 if have curl; then
   dl()  { curl -fsSL "$1"; }
@@ -43,7 +60,13 @@ fi
 # --- resolve the version -----------------------------------------------------
 version="${BEDIT_VERSION:-}"
 if [ -z "$version" ]; then
-  version="$(dl "https://api.github.com/repos/${REPO}/releases/latest" \
+  # Where github.com's own /releases/latest redirects to. Not the API first: it answers 60
+  # unauthenticated requests an hour for an address, which an office or a CI runner shares.
+  if have curl; then
+    version="$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+      "https://github.com/${REPO}/releases/latest" 2>/dev/null | sed -n 's|.*/releases/tag/||p')"
+  fi
+  [ -n "$version" ] || version="$(dl "https://api.github.com/repos/${REPO}/releases/latest" \
     | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1)"
   [ -n "$version" ] || die "could not determine the latest release (set BEDIT_VERSION)"
 fi
@@ -96,5 +119,7 @@ case ":$PATH:" in
   *":$INSTALL_DIR:"*) ;;
   *) say "add it to your PATH:  export PATH=\"$INSTALL_DIR:\$PATH\"" ;;
 esac
-"$INSTALL_DIR/bedit" --version 2>/dev/null || true
+# A bedit that does not start is not an install: say so here, with what the system said.
+"$INSTALL_DIR/bedit" --version \
+  || die "bedit is installed but does not start on this system (the line above says why)"
 say "done — run:  bedit   (or bedit notes.txt)"

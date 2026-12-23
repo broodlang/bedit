@@ -6,8 +6,8 @@ written in — and this repo is that editor.
 
 ## Install
 
-One file with its own Brood runtime inside: you do not need Brood. Linux (x86_64 and arm64)
-and macOS (Apple Silicon):
+One file with its own Brood runtime inside: you do not need Brood. Linux (x86_64 and arm64,
+glibc 2.39 or newer: Ubuntu 24.04, Debian 13) and macOS (Apple Silicon):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/broodlang/bedit/main/scripts/install.sh | sh
