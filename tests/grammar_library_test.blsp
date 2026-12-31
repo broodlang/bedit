@@ -1,0 +1,193 @@
+;; A grammar LIBRARY as a file: rebuilt in place and loaded again, and vetted in a child before
+;; it is loaded (brood ADR-583, ADR-660). Each needs a real grammar behind a one-line C shim, so
+;; it is asked here, where CI installs them (`parsed-languages`), and not in brood, which is
+;; built with Ruby's and Elixir's alone. The libraries that crash or never answer are brood's own
+;; tests: they are a few lines of C.
+(defmodule grammar-library-test
+  (:use test)
+  (:use editor/treesit)
+  (:use editor/grammar-install))
+
+(purge-stale-temp "brood-grammarpin-")
+(purge-stale-temp "brood-grammarvet-")
+
+;; the linker's `-l:FILE` is GNU's, so the shims are built on Linux only
+(def- shims? (and (os/which "cc") (= (os/type) :linux)))
+
+;; where `testkit/load-test-grammar` finds the installed grammars
+(def- grammar-dir
+  (or (os/env "BROOD_TEST_GRAMMARS")
+    (path/join (or (os/env "BROOD_USER_CONFIG_HOME") "") "bedit" "grammars")))
+
+;; A library rebuilt IN PLACE and loaded again is the new build (ADR-583). The dynamic loader
+;; answers a name it has opened with the object it already has, so before the private
+;; content-named copy this kept parsing with the first build until the process restarted.
+;; Two one-line shims export the same entry point, `tree_sitter_tsswap`, each answering a
+;; different installed grammar (JSON, then TOML) — two builds of one "language" whose node
+;; kinds tell them apart, compiled in a moment.
+(defn- swap-shim (dir grammar out)
+  ;; a library exporting `tree_sitter_tsswap` that answers `grammar`'s language
+  (let (source (path/join dir (str "shim-" grammar ".c"))
+        entry (str "tree_sitter_" grammar))
+    (file/spit source
+      (str "extern const void *"
+        entry "(void);\n" "const void *tree_sitter_tsswap(void) { return " entry "(); }\n"))
+    (os/cmd "cc"
+      ["-shared"
+        "-fPIC"
+        "-o"
+        out
+        source
+        (str "-L" grammar-dir)
+        (str "-l:libtree-sitter-" grammar ".so")
+        (str "-Wl,-rpath," grammar-dir)])))
+
+;; `:serial`: both tests load a library under `:tsswap`, and the grammar registry is the
+;; process's, so run side by side one read the other's entry (brood KI-419).
+(describe "a grammar replaced at the same path and loaded again"
+  :serial :skip-unless
+  (and shims? (testkit/load-test-grammar :json) (testkit/load-test-grammar :toml))
+  "no C compiler, or no json or toml grammar installed"
+  (test "the new build is the one in use, and a held tree of it parses afresh"
+    (let (root (temp-dir "brood-grammarpin-")
+          library (path/join root "libtree-sitter-tsswap.so")
+          built-json (path/join root "json.so")
+          built-toml (path/join root "toml.so"))
+      (file/mkdir root)
+      (swap-shim root "json" built-json)
+      (swap-shim root "toml" built-toml)
+      (file/cp built-json library)
+      (%tree-sitter-load-grammar library :tsswap)
+      (let (first-info (grammar-info :tsswap)
+            tree (open-tree "{\"a\": 1}\n" :tsswap))
+        (is (contains? (:named first-info) :object))
+        ;; opened from a copy beside it, which is gone once mapped
+        (assert= (:loaded-via first-info) :beside)
+        (assert= (sort (file/ls root))
+          (sort ["json.so" "libtree-sitter-tsswap.so" "shim-json.c" "shim-toml.c" "toml.so"]))
+        ;; rebuilt in place: a new file at the same path
+        (file/rm library)
+        (file/cp built-toml library)
+        (%tree-sitter-load-grammar library :tsswap)
+        (let (second-info (grammar-info :tsswap))
+          (is (contains? (:named second-info) :table))
+          (refute (contains? (:named second-info) :object))
+          (assert= (:source second-info) library)
+          (refute (= (grammar-fingerprint first-info) (grammar-fingerprint second-info)))
+          ;; a parse is the new grammar's, and the held tree of the old one is not
+          ;; reparsed from: what changed is everything
+          (assert= (:kind (%tree-sitter-parse "a = 1\n" :tsswap)) :document)
+          (let (next (update-tree tree "a = 1\n" :tsswap))
+            (assert= (tree-changes next) true)
+            (free-tree next)))
+        (free-tree tree))
+      ;; the same build loaded again is the object already loaded, not a second one
+      (%tree-sitter-load-grammar library :tsswap)
+      (is (contains? (:named (grammar-info :tsswap)) :table))
+      (file/rmdir root)))
+
+  ;; A grammar directory the user cannot write: the copy goes to the user's cache directory,
+  ;; and the rebuilt library is still the one in use. (Skipped as root, who writes anyway.)
+  (test "a read-only grammar directory falls back to the cache"
+    (let (root (temp-dir "brood-grammarpin-")
+          locked (path/join root "locked")
+          library (path/join locked "libtree-sitter-tsswap.so")
+          built-json (path/join root "json.so"))
+      (file/mkdir locked)
+      (swap-shim root "json" built-json)
+      (file/cp built-json library)
+      (os/cmd "chmod" ["555" locked])
+      (when (not (os/cmd-ok? (os/cmd "sh" ["-c" "touch \"$1/probe\"" "sh" locked])))
+        (%tree-sitter-load-grammar library :tsswap)
+        (let (info (grammar-info :tsswap))
+          (assert= (:loaded-via info) :cache)
+          (assert= (:source info) library)
+          (is (contains? (:named info) :object))))
+      (os/cmd "chmod" ["755" locked])
+      (file/rmdir root))))
+
+(defn- vet-build (dir lang source &optional (link []))
+  ;; compile `source` into `dir`/libtree-sitter-`lang`.so; answers the library's path
+  (let (c-file (path/join dir (str (->string lang) ".c"))
+        library (path/join dir (str "libtree-sitter-" (->string lang) ".so")))
+    (file/spit c-file source)
+    (let (result (os/cmd "cc" (append ["-shared" "-fPIC" "-o" library c-file] link)))
+      (when (not (os/cmd-ok? result))
+        (error "vet-build: cc failed: " (get result :stderr)))
+      library)))
+
+;; The healthy case needs a real grammar: an editor's installed JSON grammar, behind a shim
+;; exporting it under a name of this test's own.
+(defn- vet-json-shim (dir)
+  ;; a library exporting the installed JSON grammar as `tree_sitter_vetjson`
+  (vet-build dir
+    :vetjson "extern const void *tree_sitter_json(void);\nconst void *tree_sitter_vetjson(void) { return tree_sitter_json(); }\n"
+    [(str "-L" grammar-dir) "-l:libtree-sitter-json.so" (str "-Wl,-rpath," grammar-dir)]))
+
+(defn- vet-real-cache-verdicts ()
+  ;; where a pass would go outside a test run: the user's cache, normalized
+  (let (cache (os/env "XDG_CACHE_HOME")
+        base (if (and (string? cache) (not (= cache "")))
+               cache
+               (path/join (or (os/env "HOME") "") ".cache")))
+    (path/normalize (path/join base "brood" "grammar-verdicts"))))
+
+(defn- vet-listing (dir)
+  (if (file/dir? dir) (sort (file/ls dir)) []))
+
+(describe "a test run's verdicts stay in its scratch home"
+  :skip-unless (and shims? (testkit/load-test-grammar :json))
+  "no C compiler, or no json grammar installed"
+  ;; the stdlib image keeps XDG_CACHE_HOME shared, so the pass a vetting keeps under test
+  ;; must go somewhere else
+  (test "a pass is written under the scratch home and nothing under the real cache"
+    (let (scratch (test/scratch-dir))
+      (when scratch
+        (let (dir (temp-dir "brood-grammarvet-")
+              _ (file/mkdir dir)
+              library (vet-json-shim dir)
+              real (vet-real-cache-verdicts)
+              before (vet-listing real)
+              verdict (vet-grammar library :vetjson {:force true})
+              kept (path/normalize (path/join scratch
+                                     "cache"
+                                     "brood"
+                                     "grammar-verdicts"
+                                     (str (grammar-file-hash library) ".blsp"))))
+          (assert= (:verdict verdict) :passed)
+          (is (file/exists? kept))
+          (refute (string/starts-with? kept (str real "/")))
+          (refute (file/exists? (path/join real (str (grammar-file-hash library) ".blsp"))))
+          (assert= (vet-listing real) before)
+          (file/rmdir dir))))))
+
+(describe "a healthy grammar"
+  :skip-unless (and shims? (testkit/load-test-grammar :json))
+  "no C compiler, or no json grammar installed"
+  (test "passes once, with its corpus, and loads"
+    (let (dir (temp-dir "brood-grammarvet-")
+          _ (file/mkdir dir)
+          library (vet-json-shim dir)
+          verdict (vet-grammar library
+                    :vetjson {:corpus ["{\"a\": [1, 2]}" "[" "\"\\u"] :force true}))
+      (assert= (:verdict verdict) :passed)
+      (is (> (:inputs verdict) 20))
+      (assert= (:cached (vet-grammar library :vetjson)) true)
+      (%tree-sitter-load-grammar library :vetjson)
+      (assert= (:kind (%tree-sitter-parse "{\"a\": 1}" :vetjson)) :document)
+      (file/rmdir dir))))
+
+;; A grammar load moves only ITS language's epoch: a held Elixir tree still reparses
+;; incrementally after the HCL grammar loads. One runtime-wide counter made every held tree of
+;; every language parse afresh whenever any grammar loaded — a file of a new language opened.
+(describe "a grammar load leaves other languages' trees incremental"
+  :skip-unless (and (testkit/load-test-grammar :elixir) (testkit/load-test-grammar :hcl))
+  "no elixir or hcl grammar installed"
+  (test "an Elixir tree reparses incrementally across an HCL grammar load"
+    (let (src "x = 1\ny = 2\n"
+          tree (open-tree src :elixir)
+          _ (%tree-sitter-load-grammar (path/join grammar-dir "libtree-sitter-hcl.so") :hcl)
+          next (update-tree tree "x = 1\ny = 23\n" :elixir))
+      (is (vector? (tree-changes next)))
+      (free-tree tree)
+      (free-tree next))))

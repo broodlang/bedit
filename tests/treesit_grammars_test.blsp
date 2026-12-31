@@ -1,0 +1,400 @@
+;; brood's tree-sitter services (`editor/treesit`: faces by place, injections, `indent-column`
+;; on whole and broken parses) over the grammars bedit installs. brood itself is built with
+;; Ruby's and Elixir's alone and tests its half with those; what needs another language's
+;; grammar is asked here, where every one bedit declares is fetched (CI's `parsed-languages`).
+;; Each group skips without its grammar, as the language tests do.
+(defmodule treesit-grammars-test
+  (:use test)
+  (:use editor/treesit))
+
+(defn- ts-at-end (text lang spec)
+  ;; the column RET at the end of `text` lands on
+  (editor/treesit/indent-column text lang (count text) spec))
+
+(defn- ts-last-line (text lang spec)
+  ;; the column `text`'s last line is indented to
+  (editor/treesit/indent-column text
+    lang
+    (inc (or (string/last-index-of text "\n" (dec (count text))) -1))
+    spec))
+
+(defn- ts-columns (text lang spec)
+  ;; every line's column but the empty one after the final newline
+  (let (lines (string/split text "\n"))
+    (vec (map (range (dec (count lines)))
+           (fn (index)
+             (editor/treesit/indent-column text
+               lang
+               (fold (take lines index) 0 (fn (acc line) (+ acc (count line) 1)))
+               spec))))))
+
+;; Every name in HCL is an `identifier`; where it sits is the only thing telling a block's
+;; type from an attribute's name from a called function.
+(def ts-hcl-faces
+  {:string_lit :label
+   {:parent :block :kind :identifier :nth 0} :block-type
+   {:parent :attribute :kind :identifier} :attribute
+   {:parent :function_call :kind :identifier} :function
+   :identifier :name})
+
+(def ts-hcl-src
+  "resource \"aws_instance\" \"web\" {\n  ami = lookup(var.amis, \"x\")\n  user_data = <<-EOT\n    #!/bin/bash\n\n      echo hi\n}\n  EOT\n}\nlocals {\n  a = 1\n}\n")
+
+(describe "HCL: context faces"
+  :skip-unless (testkit/load-test-grammar :hcl)
+  "no hcl grammar installed"
+  (test "block type, label, attribute name, function name and variable each their own"
+    (let (spans (%tree-sitter-spans ts-hcl-src :hcl ts-hcl-faces false)
+          named (fn (from) (nth (seq/find spans (fn (sp) (= (first sp) from))) 2)))
+      (assert= (named 0) :block-type)
+      (assert= (named 9) :label)
+      (assert= (named 34) :attribute)
+      (assert= (named 40) :function)
+      (assert= (named 47) :name)
+      ;; `locals` is a block type too, with no label after it
+      (assert= (named (index-of ts-hcl-src "locals")) :block-type)))
+
+  (test "the held tree's spans equal the text's, over the whole file and a window"
+    (let (tree (editor/treesit/open-tree ts-hcl-src :hcl)
+          whole (%tree-sitter-spans ts-hcl-src :hcl ts-hcl-faces false))
+      (assert= (%tree-sitter-tree-spans tree ts-hcl-faces false 0 (count ts-hcl-src))
+        whole)
+      ;; a window starting inside the first block still sees `ami` as an attribute
+      (assert= (%tree-sitter-tree-spans tree ts-hcl-faces false 34 61)
+        (vec (seq/filter whole (fn (sp) (and (>= (first sp) 34) (< (first sp) 61))))))
+      (editor/treesit/free-tree tree))))
+
+(def ts-hcl-indent
+  {:width 2
+   :blocks #{}
+   :brackets #{:block :object :tuple :function_call}
+   :dedent #{}
+   :opens #{"{" "[" "("}
+   :verbatim #{:heredoc_template}})
+
+(describe "HCL: verbatim heredoc lines"
+  :skip-unless (testkit/load-test-grammar :hcl)
+  "no hcl grammar installed"
+  (test "a heredoc's lines keep their indentation; a blank one continues the content's"
+    (let (lines (string/split ts-hcl-src "\n")
+          bol (fn (i) (fold (take lines i) 0 (fn (acc l) (+ acc (count l) 1))))
+          column (fn (spec i) (editor/treesit/indent-column ts-hcl-src :hcl (bol i) spec)))
+      ;; resource · ami · user_data · #!/bin/bash · blank · echo · `}` · EOT · } · locals · a · }
+      (assert= (map (range 0 12) (fn (i) (column ts-hcl-indent i)))
+        '(0 2 2 4 4 6 0 2 0 0 2 0))
+      ;; the opening line is code; without :verbatim the content is re-indented as code
+      (assert= (column (dissoc ts-hcl-indent :verbatim) 5) 2)))
+
+  (test "the held tree agrees"
+    (let (tree (editor/treesit/open-tree ts-hcl-src :hcl)
+          echo-bol (index-of ts-hcl-src "      echo"))
+      (assert= (editor/treesit/indent-column ts-hcl-src :hcl echo-bol ts-hcl-indent tree) 6)
+      (editor/treesit/free-tree tree)))
+
+  ;; the answer is a COLUMN: a line indented with tabs keeps the column its tabs reach, at
+  ;; the ambient tab width (ADR-537) — not the count of its tab characters
+  (test "a heredoc line indented with tabs keeps its column, not its character count"
+    (let (src "x = <<EOT\n\t\techo hi\n\t\t\nEOT\n"
+          echo-bol (or (index-of src "\t\techo") -1)
+          blank-bol (+ echo-bol (count "\t\techo hi\n")))
+      (assert= (editor/treesit/indent-column src :hcl echo-bol ts-hcl-indent) 16)
+      (assert= (binding (*tab-width* 4)
+                 (editor/treesit/indent-column src :hcl echo-bol ts-hcl-indent))
+        8)
+      ;; a blank verbatim line continues the content's column
+      (assert= (editor/treesit/indent-column src :hcl blank-bol ts-hcl-indent) 16))))
+
+(describe "Rust and Go: a call's function name"
+  :skip-unless (and (testkit/load-test-grammar :rust) (testkit/load-test-grammar :go))
+  "no rust or go grammar installed"
+  (test "the identifier filling `function` is not the one in the arguments"
+    (let (calls {{:field :function :kind :identifier} :function :identifier :name})
+      (assert= (%tree-sitter-spans "fn main() { let x = foo(y); }\n" :rust calls false)
+        [[3 7 :name] [16 17 :name] [20 23 :function] [24 25 :name]])
+      (assert= (%tree-sitter-spans "package m\nfunc main() { x := foo(y) }\n" :go calls false)
+        [[15 19 :name] [24 25 :name] [29 32 :function] [33 34 :name]]))))
+
+(describe "Rust: a method call's name by its parent's place"
+  :skip-unless (testkit/load-test-grammar :rust)
+  "no rust grammar installed"
+  (test "`bar` in `s.bar()` is a method; `x` in `p.x` is a field read"
+    (let (src "fn main() { s.bar(); let y = p.x; }\n"
+          faces {{:kind :field_identifier :parent {:kind :field_expression :field :function}} :method
+                 :field_identifier :field}
+          tree (editor/treesit/open-tree src :rust))
+      (assert= (%tree-sitter-spans src :rust faces false) [[14 17 :method] [31 32 :field]])
+      (assert= (%tree-sitter-tree-spans tree faces false 0 (count src))
+        (%tree-sitter-spans src :rust faces false))
+      (editor/treesit/free-tree tree))))
+
+(describe "injections: an HCL heredoc as Python"
+  :skip-unless (and (testkit/load-test-grammar :hcl) (testkit/load-test-grammar :python))
+  "no hcl or python grammar installed"
+  (test "the heredoc's identifier names the language; its pieces are one document"
+    (let (src "x = <<-PY\n  def f(): return \"${var.a}\"\nPY\n"
+          injections {:rules [{:content {:kind :template_literal :parent :heredoc_template}
+                               :lang-from :heredoc_identifier
+                               :aliases {"PY" :python}}]
+                      :faces {:python {:string :py-string :identifier :py-name}}}
+          host {:heredoc_template :str}
+          tree (editor/treesit/open-tree src :hcl)
+          spans (%tree-sitter-spans src :hcl host true injections))
+      ;; Python's `""` spans the `${var.a}` between its quotes; each quote is its own piece
+      (assert= spans
+        [[4 12 :str]
+          [12 15 :__keyword__]
+          [16 17 :py-name]
+          [21 27 :__keyword__]
+          [28 29 :py-string]
+          [29 37 :str]
+          [37 38 :py-string]
+          [38 41 :str]])
+      (assert= (%tree-sitter-tree-spans tree host true 0 (count src) injections) spans)
+      (editor/treesit/free-tree tree))))
+
+(describe "node-children with all?: an HCL block's braces"
+  :skip-unless (testkit/load-test-grammar :hcl)
+  "no hcl grammar installed"
+  (test "the braces after a block's labels are in the block's children"
+    ;; HCL wraps each brace in a named one-character node (`block_start`, `block_end`):
+    ;; a matcher compares a child's extent with the brace token's, as it lifts a wrapper
+    (let (src "resource \"a\" \"b\" {\n  x = 1\n}\n"
+          kids (%tree-sitter-kids src :hcl 18 true))
+      (assert= (map kids (fn (k) [(:kind k) (:start k) (:end k)]))
+        '([:identifier 0 8] [:string_lit 9 12]
+           [:string_lit 13 16]
+           [:block_start 17 18]
+           [:body 21 26]
+           [:block_end 27 28])))))
+
+(def ts-c-indent
+  {:width 4
+   :brackets #{:compound_statement
+               :field_declaration_list :initializer_list :argument_list :parameter_list}
+   :dedent #{"case" "default"}})
+
+(describe "indent-column on a broken parse: an unclosed delimiter"
+  :skip-unless (testkit/load-test-grammar :c)
+  "no c grammar installed"
+  (test "the line below an unclosed `{` goes a level in from the opener's line"
+    (assert= (ts-at-end "struct point {\n" :c ts-c-indent) 4)
+    (assert= (ts-at-end "int f() {\n    int v[] = {\n" :c ts-c-indent) 8))
+
+  (test "a closing `}` sits at the line its opener's statement begins on"
+    (assert= (ts-last-line "int f() {\n    while (x) {\n        y();\n}" :c ts-c-indent) 4))
+
+  (test "a bracket in a comment or a string opens nothing"
+    (assert= (ts-at-end "int f() { // {\n" :c ts-c-indent) 4)
+    (assert= (ts-at-end "int f() {\n    s = \"{\";\n" :c ts-c-indent) 4))
+
+  (test "an opener on a continued line is measured from where its statement begins"
+    (assert= (ts-at-end "void run(int n,\n         int t) {\n" :c ts-c-indent) 4))
+
+  (test "below a `(` with content after it, the next line aligns under that content"
+    (assert= (ts-at-end "int f() {\n    g(a,\n" :c ts-c-indent) 6))
+
+  (test "a :dedent word right below the opener backs out of the level it gave"
+    (assert= (ts-last-line "int f() {\n    switch (x) {\n    case" :c ts-c-indent) 4))
+
+  (test "the tokens: the real ones, a held tree answering as the text"
+    (let (text "int f() {\n    s = \"{\";\n    g(1);\n"
+          tokens (%tree-sitter-tokens text :c (count text) #{"{" "}" "(" ")"})
+          tree (open-tree text :c))
+      ;; the string's `{` is none, and a clean construct before the offset is skipped whole
+      (assert= (vec (map (seq/filter tokens (fn (token) (= (:kind token) "{"))) :start)) [8])
+      (assert= (%tree-sitter-tree-tokens tree (count text) #{"{" "}" "(" ")"}) tokens)
+      (free-tree tree)))
+
+  (test "no span is empty: a node the parser inserted while recovering colours nothing"
+    (let (text "int f() {\n    if (x) {\n")
+      (is (every? (%tree-sitter-spans text :c {} #{:keywords :punctuation})
+            (fn (span) (< (first span) (second span))))))))
+
+(def ts-lua-indent
+  {:width 2
+   :dedent {"end" 0 "else" 0 "elseif" 0 "until" 0}
+   :pairs {"function" "end" "if" "end" "do" "end" "repeat" "until"}})
+
+(describe "indent-column on a broken parse: keyword :pairs"
+  :skip-unless (testkit/load-test-grammar :lua)
+  "no lua grammar installed"
+  (test "below an unclosed keyword block, a level in"
+    (assert= (ts-at-end "function f()\n  if x then\n" :lua ts-lua-indent) 4))
+
+  (test "a middle word re-opens its block: the line below it goes a level in from it"
+    (assert= (ts-at-end "function f()\n  if x then\n    a()\n  elseif y then\n" :lua ts-lua-indent)
+      4)
+    (assert= (ts-last-line "function f()\n  if x then\n    a()\nelse" :lua ts-lua-indent) 2))
+
+  (test "a closer sits at its opener's line"
+    (assert= (ts-last-line "function f()\n  if x then\n    a()\nend" :lua ts-lua-indent) 2)
+    (assert= (ts-last-line "function f()\n  repeat\n    a()\nuntil" :lua ts-lua-indent) 2))
+
+  (test "a keyword closer never closes past an open delimiter"
+    ;; the `end` closes the `function` inside the table, and the table stays open
+    (assert= (ts-at-end "t = {\n  f = function() end,\n" :lua ts-lua-indent) 2)))
+
+(describe "indent-column on a broken parse: a continuation"
+  :skip-unless (testkit/load-test-grammar :bash)
+  "no bash grammar installed"
+  (test "a second continued line stays with the first, and the line after the run goes back"
+    (let (spec {:width 2 :continues #{"\\"}})
+      (assert= (ts-at-end "if x; then\n  a \\\n    b \\\n" :bash spec) 4)
+      (assert= (ts-at-end "if x; then\n  a \\\n    b\n" :bash spec) 2))))
+
+(describe "indent-column at the end of the text"
+  :skip-unless (testkit/load-test-grammar :html)
+  "no html grammar installed"
+  (test "an element the grammar closes at the end of input still encloses the line below it"
+    (assert= (ts-at-end "<html>\n  <body>\n" :html {:width 2 :brackets #{:element} :dedent #{"</"}})
+      4)))
+
+(describe "face tables: :has, a child the node must have"
+  :skip-unless (testkit/load-test-grammar :rust)
+  "no rust grammar installed"
+  (test "a `line_comment` holding a `doc_comment` takes the doc face, a plain one its own"
+    (let (text "/// Doc.\n// note\nfn f() {}\n"
+          table {:line_comment :comment {:kind :line_comment :has :doc_comment} :doc}
+          spans (%tree-sitter-spans text :rust table false))
+      (assert= (vec (map spans (fn (span) [(first span) (nth span 2)]))) [[0 :doc] [9 :comment]])))
+  (test "a :has map asks the child's kind and text"
+    (let (text "/// Doc.\n//! Inner.\n"
+          table {:line_comment :comment
+                 {:kind :line_comment :has {:kind :inner_doc_comment_marker :text "!"}} :inner}
+          spans (%tree-sitter-spans text :rust table false))
+      (assert= (vec (map spans (fn (span) (nth span 2)))) [:comment :inner]))))
+
+(describe "face tables: :not, a selector the node must not satisfy"
+  :skip-unless (testkit/load-test-grammar :rust)
+  "no rust grammar installed"
+  (test "an identifier not filling a call's function field takes the face; the callee none"
+    (assert= (%tree-sitter-spans "fn main() { let x = foo(y); }\n"
+               :rust {{:kind :identifier :not {:field :function}} :name}
+               false)
+      [[3 7 :name] [16 17 :name] [24 25 :name]])))
+
+(describe "indent-column: :verbatim-from-start"
+  :skip-unless (and (testkit/load-test-grammar :php) (testkit/load-test-grammar :perl))
+  "no php or perl grammar installed"
+  (test "a block comment starting a line in a function is code, indented as a one-line one is"
+    (let (spec {:width 4 :brackets #{:compound_statement} :verbatim #{:comment}})
+      ;; its second line is content, and keeps its column
+      (assert= (ts-columns "<?php\nfunction f() {\n/* a\n b */\n$x = 1;\n}\n" :php spec)
+        [0 0 4 1 4 0])
+      (assert= (ts-columns "<?php\nfunction f() {\n/* a */\n$x = 1;\n}\n" :php spec)
+        [0 0 4 4 0])))
+  (test "a heredoc body named in :verbatim-from-start keeps its first line where it is"
+    (let (text "sub f {\n    print <<EOT;\n  hi\n    there\nEOT\n}\n"
+          spec {:width 4 :brackets #{:block}})
+      (assert= (ts-columns text :perl (assoc spec :verbatim-from-start #{:heredoc_content}))
+        [0 4 2 4 0 0])
+      ;; named only :verbatim, its first line is code
+      (assert= (ts-columns text :perl (assoc spec :verbatim #{:heredoc_content})) [0 4 4 4 0 0]))))
+
+(describe "indent-column on a broken parse: openers that end in no word nest"
+  :skip-unless (and (testkit/load-test-grammar :php) (testkit/load-test-grammar :scala))
+  "no php or scala grammar installed"
+  (test "PHP's `:` and Scala's `=` open a level each, nested"
+    (assert= (ts-at-end "<?php\nif ($a):\n    if ($b):\n" :php {:width 4 :opens #{":"}}) 8)
+    (assert= (ts-at-end "object A {\ndef f =\n  def g =\n" :scala {:width 2 :opens #{"="}}) 4))
+  (test "the same token named in :continues adds its level once"
+    (assert= (ts-at-end "<?php\nif ($a):\n    if ($b):\n" :php {:width 4 :continues #{":"}}) 4)))
+
+(def ts-heex-indent
+  {:width 2
+   :brackets #{:tag}
+   :dedent #{"</"}
+   :middles #{"else"}
+   :clauses #{"->"}
+   :pairs {"do" "ending_expression_value"}
+   :token-blocks true})
+
+(describe "indent-column: :token-blocks, a block no node encloses"
+  :skip-unless (testkit/load-test-grammar :heex)
+  "no heex grammar installed"
+  (test "HEEx's `<%= if … do %>` … `<% else %>` … `<% end %>` directives bound a level"
+    (assert= (ts-columns "<main>\n  <%= if a do %>\n    <p>x</p>\n  <% else %>\n    <ul>\n      <li>y</li>\n    </ul>\n  <% end %>\n</main>\n"
+               :heex ts-heex-indent)
+      [0 2 4 2 4 6 4 2 0]))
+  (test "without the key, the directives' block is invisible"
+    (let (text "<%= if a do %>\n  <p>x</p>\n<% end %>\n")
+      (assert= (editor/treesit/indent-column text
+                 :heex (index-of text "  <p>")
+                 {:width 2 :brackets #{:tag} :pairs {"do" "ending_expression_value"}})
+        0))))
+
+(describe "indent-column: :token-blocks with clauses, middles and delimiters"
+  :skip-unless (testkit/load-test-grammar :heex)
+  "no heex grammar installed"
+  (test "a `case`'s clauses: each clause line backs out of the clause before, `end` out of all"
+    (assert= (ts-columns "<div>\n  <%= case x do %>\n    <% 1 -> %>\n      a\n    <% 2 -> %>\n      b\n  <% end %>\n</div>\n"
+               :heex ts-heex-indent)
+      [0 2 4 6 4 6 2 0]))
+  (test "a :middles word is a directive's, never text's: `else entirely` in a paragraph stays"
+    (assert= (ts-columns "<p>\n  Something\n  else entirely\n</p>\n" :heex ts-heex-indent)
+      [0 2 2 0]))
+  (test "a closing line that starts with a brace still dedents at its keyword"
+    ;; HEEx braces an expression with `{` and `}` tokens; the `end` after them still closes
+    (assert= (ts-columns "<%= if a do %>\n  {@x}\n{@y} <% end %>\n" :heex ts-heex-indent) [0 2 0]))
+  (test "the limit: a `fn` the parse has no token for reads its `->` as a clause of the `do`"
+    ;; HEEx's expression is one leaf, so its `<% end %>` closes the enclosing `do` too — the
+    ;; `z` after it would be at 2 with a vocabulary that saw the `fn`
+    (assert= (ts-columns "<%= if a do %>\n  <%= Enum.map xs, fn y -> %>\n    <p>y</p>\n  <% end %>\n  z\n<% end %>\n"
+               :heex ts-heex-indent)
+      [0 2 4 0 0 0])))
+
+(describe "indent-column on a broken parse: :token-blocks closers and clauses"
+  :skip-unless (testkit/load-test-grammar :heex)
+  "no heex grammar installed"
+  (test "a line's first keyword closes wherever on the line it sits, and a clause sits at the last"
+    (let (above "<main>\n  <%= case @status do %>\n    <% :ok -> %>\n      <p>\n        x\n      </p>\n")
+      (assert= (ts-last-line (str above "<% _ -> %>") :heex ts-heex-indent) 4)
+      (assert= (ts-last-line (str above "<% end %>") :heex ts-heex-indent) 2))))
+
+;;  0         10      17      24   29                          53  56
+;;  RUN <<EOT\necho a\necho b\nEOT\nRUN cat <<EOF > /x && ls\nhi\nEOF\n
+(def ts-docker-src "RUN <<EOT\necho a\necho b\nEOT\nRUN cat <<EOF > /x && ls\nhi\nEOF\n")
+(def ts-docker-host {:heredoc_marker :marker :heredoc_end :end})
+(def ts-docker-bash {:command_name :cmd :word :w :ERROR :err :file_redirect :redirect})
+
+(describe "injections: a Dockerfile heredoc as bash"
+  :skip-unless (and (testkit/load-test-grammar :dockerfile) (testkit/load-test-grammar :bash))
+  "no dockerfile or bash grammar installed"
+
+  (test "the <<EOT marker and the closing EOT stay the host's; bash parses the rest"
+    (assert= (%tree-sitter-spans ts-docker-src
+               :dockerfile ts-docker-host
+               false
+               {:rules [{:content {:kind :shell_fragment :parent :shell_command}
+                         :exclude :heredoc_marker
+                         :lang :bash}
+                         {:content :heredoc_block :exclude :heredoc_end :lang :bash}]
+                :faces {:bash ts-docker-bash}})
+      [[4 9 :marker]
+        [10 14 :cmd]
+        [15 16 :w]
+        [17 21 :cmd]
+        [22 23 :w]
+        [24 27 :end]
+        [32 35 :cmd]
+        [36 41 :marker]
+        [42 46 :redirect]
+        [50 52 :cmd]
+        [53 55 :cmd]
+        [56 59 :end]]))
+
+  (test "heredoc lines handed over one by one still parse as lines"
+    ;; before ADR-496 the parser saw `echo a echo b`: the second `echo` was an argument
+    (assert= (%tree-sitter-spans ts-docker-src
+               :dockerfile ts-docker-host
+               false
+               {:rules [{:content :heredoc_line :lang :bash}] :faces {:bash ts-docker-bash}})
+      [[4 9 :marker]
+        [10 14 :cmd]
+        [15 16 :w]
+        [17 21 :cmd]
+        [22 23 :w]
+        [24 27 :end]
+        [36 41 :marker]
+        [53 55 :cmd]
+        [56 59 :end]])))
